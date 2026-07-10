@@ -114,6 +114,7 @@ pub(crate) fn spawn_exit_watcher(
     process_id: i32,
     transcript: Arc<Mutex<HeadTailBuffer>>,
     started_at: Instant,
+    wake_on_exit: bool,
 ) {
     let exit_token = process.cancellation_token();
     let output_drained = process.output_drained_notify();
@@ -123,37 +124,102 @@ pub(crate) fn spawn_exit_watcher(
         output_drained.notified().await;
 
         let duration = Instant::now().saturating_duration_since(started_at);
+        let command_display = codex_shell_command::parse_command::shlex_join(&command);
         if let Some(message) = process.failure_message() {
             emit_failed_exec_end_for_unified_exec(
-                session_ref,
-                turn_ref,
+                Arc::clone(&session_ref),
+                Arc::clone(&turn_ref),
                 call_id,
                 command,
                 cwd,
                 Some(process_id.to_string()),
-                transcript,
+                Arc::clone(&transcript),
                 String::new(),
                 message,
                 duration,
             )
             .await;
+            if wake_on_exit {
+                let output = resolve_aggregated_output(&transcript, String::new()).await;
+                notify_manage_task_completion(
+                    &session_ref,
+                    process_id,
+                    &command_display,
+                    None,
+                    &output,
+                )
+                .await;
+            }
         } else {
             let exit_code = process.exit_code().unwrap_or(-1);
             emit_exec_end_for_unified_exec(
-                session_ref,
-                turn_ref,
+                Arc::clone(&session_ref),
+                Arc::clone(&turn_ref),
                 call_id,
                 command,
                 cwd,
                 Some(process_id.to_string()),
-                transcript,
+                Arc::clone(&transcript),
                 String::new(),
                 exit_code,
                 duration,
             )
             .await;
+            if wake_on_exit {
+                let output = resolve_aggregated_output(&transcript, String::new()).await;
+                notify_manage_task_completion(
+                    &session_ref,
+                    process_id,
+                    &command_display,
+                    Some(exit_code),
+                    &output,
+                )
+                .await;
+            }
         }
     });
+}
+
+/// Delivers a background task's completion as a real user-role message, starting
+/// a new turn if the thread is idle, or queuing it for the next turn otherwise.
+///
+/// Deliberately does NOT use `Op::InterAgentCommunication` — that would surface
+/// as a `ResponseItem::AgentMessage` envelope instead of a genuine user message
+/// (see docs/superpowers/specs/2026-07-10-manage-task-schedule-design.md, section 2.1).
+async fn notify_manage_task_completion(
+    session: &Arc<Session>,
+    process_id: i32,
+    command_display: &str,
+    exit_code: Option<i32>,
+    output: &str,
+) {
+    const MAX_OUTPUT_CHARS: usize = 4000;
+    let truncated_output = if output.chars().count() > MAX_OUTPUT_CHARS {
+        let mut truncated: String = output.chars().take(MAX_OUTPUT_CHARS).collect();
+        truncated.push_str("\n[output truncated]");
+        truncated
+    } else {
+        output.to_string()
+    };
+    let status = match exit_code {
+        Some(code) => format!("exit code {code}"),
+        None => "a failure".to_string(),
+    };
+    let text = format!(
+        "Background task {process_id} (`{command_display}`) finished with {status}.\n\n{truncated_output}"
+    );
+    let item = codex_protocol::models::ResponseItem::Message {
+        id: None,
+        role: "user".to_string(),
+        content: vec![codex_protocol::models::ContentItem::InputText { text }],
+        phase: None,
+        internal_chat_message_metadata_passthrough: None,
+    };
+    if let Err(err) = session.try_start_turn_if_idle(vec![item]).await {
+        session
+            .inject_no_new_turn(err.into_input(), /*current_turn_context*/ None)
+            .await;
+    }
 }
 
 async fn process_chunk(
@@ -317,7 +383,7 @@ fn split_valid_utf8_prefix_with_max(buffer: &mut Vec<u8>, max_bytes: usize) -> O
     Some(byte)
 }
 
-async fn resolve_aggregated_output(
+pub(super) async fn resolve_aggregated_output(
     transcript: &Arc<Mutex<HeadTailBuffer>>,
     fallback: String,
 ) -> String {

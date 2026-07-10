@@ -252,6 +252,7 @@ impl ExecCommandHandler {
             additional_permissions,
             justification,
             prefix_rule,
+            wake_on_exit,
             ..
         } = args;
 
@@ -365,6 +366,7 @@ impl ExecCommandHandler {
                         .permissions_preapproved,
                     justification,
                     prefix_rule,
+                    wake_on_exit,
                 },
                 &context,
             )
