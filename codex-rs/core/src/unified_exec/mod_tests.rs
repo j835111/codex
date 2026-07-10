@@ -1,12 +1,19 @@
+use super::async_watcher;
 use super::head_tail_buffer::HeadTailBuffer;
 use super::*;
 use crate::codex_thread::BackgroundTerminalInfo;
 use crate::exec::ExecCapturePolicy;
 use crate::exec::ExecExpiration;
 use crate::sandboxing::ExecRequest;
+use crate::session::TurnInput;
 use crate::session::session::Session;
 use crate::session::tests::make_session_and_context;
+use crate::session::tests::make_session_and_context_with_rx;
 use crate::session::turn_context::TurnContext;
+use crate::state::TaskKind;
+use crate::tasks::SessionTask;
+use crate::tasks::SessionTaskContext;
+use crate::tasks::SessionTaskResult;
 use crate::tools::context::ExecCommandToolOutput;
 use crate::unified_exec::WriteStdinRequest;
 use crate::unified_exec::process::OutputHandles;
@@ -19,6 +26,11 @@ use codex_exec_server::ReadResponse;
 use codex_exec_server::StartedExecProcess;
 use codex_exec_server::WriteResponse;
 use codex_exec_server::WriteStatus;
+use codex_protocol::models::ContentItem;
+use codex_protocol::models::ResponseItem;
+use codex_protocol::protocol::EventMsg;
+use codex_protocol::protocol::ExecCommandStatus;
+use codex_protocol::protocol::TurnAbortReason;
 use codex_sandboxing::SandboxType;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_output_truncation::TruncationPolicy;
@@ -34,6 +46,7 @@ use tokio::sync::Notify;
 use tokio::sync::watch;
 use tokio::time::Duration;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 async fn test_session_and_turn() -> (Arc<Session>, Arc<TurnContext>) {
     let (session, turn) = make_session_and_context().await;
@@ -929,5 +942,252 @@ async fn remote_exec_server_rejects_inherited_fd_launches() -> anyhow::Result<()
         err.to_string(),
         "Failed to create unified exec process: remote exec-server does not support inherited file descriptors"
     );
+    Ok(())
+}
+
+
+/// Test-only [`SessionTask`] that blocks forever until its cancellation token
+/// fires. Used to force a session into the "busy" state deterministically, so
+/// [`Session::try_start_turn_if_idle`] takes its reject-and-inject path instead
+/// of spawning a real (network-dependent) turn task.
+struct IdleBlockerTask;
+
+impl SessionTask for IdleBlockerTask {
+    fn kind(&self) -> TaskKind {
+        TaskKind::Regular
+    }
+
+    fn span_name(&self) -> &'static str {
+        "session_task.test_idle_blocker"
+    }
+
+    async fn run(
+        self: Arc<Self>,
+        _session: Arc<SessionTaskContext>,
+        _ctx: Arc<TurnContext>,
+        _input: Vec<TurnInput>,
+        cancellation_token: CancellationToken,
+    ) -> SessionTaskResult {
+        cancellation_token.cancelled().await;
+        Ok(None)
+    }
+}
+
+/// Spawns a real, still-running background process (mirroring what a
+/// `wake_on_exit: true` `manage_task_start`-style `exec_command` call does),
+/// then forcibly fails it via `UnifiedExecProcess::fail_and_terminate` -- the
+/// exact same primitive `process_manager::terminate_process_on_network_denial`
+/// calls in production on a background network-sandbox denial -- and starts
+/// the real `async_watcher::spawn_exit_watcher` on it with `wake_on_exit: true`.
+///
+/// Returns the process_id and call_id used, so callers can assert on the
+/// resulting events/state.
+async fn spawn_and_fail_background_process(
+    session: &Arc<Session>,
+    turn: &Arc<TurnContext>,
+    call_id: &str,
+) -> anyhow::Result<i32> {
+    let manager = &session.services.unified_exec_manager;
+    let process_id = manager.allocate_process_id().await;
+    #[allow(deprecated)]
+    let cwd = turn.cwd.clone();
+    let command = vec![
+        "bash".to_string(),
+        "-lc".to_string(),
+        "sleep 30".to_string(),
+    ];
+    let request = test_exec_request(turn, command.clone(), cwd.clone(), shell_env());
+
+    let process = Arc::new(
+        manager
+            .open_session_with_prepared_exec_env(
+                process_id,
+                &request,
+                /*tty*/ false,
+                Box::new(NoopSpawnLifecycle),
+                turn.environments
+                    .primary()
+                    .expect("turn environment")
+                    .environment
+                    .as_ref(),
+            )
+            .await?,
+    );
+    assert!(
+        !process.has_exited(),
+        "background process should still be alive before we fail it"
+    );
+
+    let context =
+        UnifiedExecContext::new(Arc::clone(session), Arc::clone(turn), call_id.to_string());
+    let transcript = Arc::new(tokio::sync::Mutex::new(HeadTailBuffer::default()));
+    async_watcher::start_streaming_output(&process, &context, Arc::clone(&transcript));
+
+    // Force the exit watcher's FAILURE branch instead of waiting for `sleep 30`
+    // to exit cleanly. This is the same primitive
+    // `terminate_process_on_network_denial` calls in production on a
+    // background network-sandbox denial.
+    process.fail_and_terminate("simulated background failure for test".to_string());
+
+    async_watcher::spawn_exit_watcher(
+        Arc::clone(&process),
+        Arc::clone(session),
+        Arc::clone(turn),
+        call_id.to_string(),
+        command,
+        cwd.into(),
+        process_id,
+        transcript,
+        Instant::now(),
+        /*wake_on_exit*/ true,
+    );
+
+    Ok(process_id)
+}
+
+/// Covers `async_watcher::spawn_exit_watcher`'s FAILURE branch (used when a
+/// background process crashes rather than exiting cleanly instead of the
+/// SUCCESS branch a clean `sleep`/exit-code path takes) and confirms that,
+/// when the thread is idle, it genuinely starts a new turn -- the same
+/// wake-mechanism proof `wake_on_exit_starts_a_new_turn_with_exit_code` (in
+/// `tests/suite/manage_task.rs`) gives for the clean-exit path, just observed
+/// via `Session` state instead of a second mocked SSE turn (see the doc
+/// comment on `wake_on_exit_failure_message_is_not_an_exit_code` below for why
+/// a full SSE-mocked integration test wasn't feasible here).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wake_on_exit_failure_branch_starts_a_new_turn_when_idle() -> anyhow::Result<()> {
+    let (session, turn, rx_event) = make_session_and_context_with_rx().await;
+    let call_id = "wake-on-exit-failure-idle";
+
+    assert!(
+        session.active_turn.lock().await.is_none(),
+        "session should start idle"
+    );
+
+    spawn_and_fail_background_process(&session, &turn, call_id).await?;
+
+    // The exit watcher's failure branch should emit a Failed ExecCommandEnd
+    // (exit_code -1, not a clean exit code) for the call.
+    let end_event = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let event = rx_event.recv().await.expect("event channel open");
+            if let EventMsg::ExecCommandEnd(ev) = event.msg
+                && ev.call_id == call_id
+            {
+                return ev;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for ExecCommandEnd");
+    assert_eq!(end_event.status, ExecCommandStatus::Failed);
+    assert_eq!(end_event.exit_code, -1);
+
+    // Because wake_on_exit was set and the thread was idle,
+    // notify_manage_task_completion's call to try_start_turn_if_idle should
+    // have genuinely started a new turn. `active_turn` flips synchronously
+    // inside that call (before the spawned turn task itself does anything),
+    // so once it is observed `Some` here, a real new turn has started -- this
+    // is not a coincidental pass.
+    let started_new_turn = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if session.active_turn.lock().await.is_some() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .is_ok();
+    assert!(
+        started_new_turn,
+        "wake_on_exit should have started a new turn while the thread was idle"
+    );
+
+    session.abort_all_tasks(TurnAbortReason::Interrupted).await;
+    Ok(())
+}
+
+/// Covers the exact wake-up message text `notify_manage_task_completion`
+/// produces on the FAILURE branch: it must say "a failure", never "exit code
+/// N" (that's the SUCCESS-branch phrasing, see `async_watcher.rs`'s `status`
+/// formatting), since a crashed background process has no exit code to report.
+///
+/// A full end-to-end proof (real SSE-mocked second turn, mirroring
+/// `wake_on_exit_starts_a_new_turn_with_exit_code`) was attempted first using
+/// `core_test_support::test_codex()`, but that harness builds `Codex`/session
+/// objects against the *plain* (non-`#[cfg(test)]`) compilation of `codex-core`
+/// that `core_test_support` itself depends on, whereas this file compiles as
+/// part of `codex-core`'s *own* `--cfg test` unit-test build. Those are two
+/// distinct compilations of the same crate, so `pub(crate)` fields (like
+/// `CodexThread::codex` / `Codex::session`, needed to reach
+/// `unified_exec_manager` and force the failure) are private from this test's
+/// perspective (`error[E0616]`), even though the source is identical -- a hard
+/// compiler boundary, not a design choice. The other realistic option (a
+/// `tests/suite` integration test triggering the failure via real
+/// network-sandbox denial, as `unified_exec_network_denial_emits_failed_background_end_event`
+/// already does) proved unreliable in this dev container (see the doc comment
+/// above `spawn_and_fail_background_process`'s caller).
+///
+/// So instead: put the session into a deterministic "busy" state with a
+/// controlled [`IdleBlockerTask`] first. That makes
+/// `notify_manage_task_completion`'s `try_start_turn_if_idle` call reject with
+/// `Busy` and fall into `Session::inject_no_new_turn`, which appends the
+/// wake-up message directly onto the *currently running* task's pending input
+/// -- no new task is spawned, so there is no race to drain it before this test
+/// can inspect it (unlike the idle/accept path, which spawns a real
+/// network-dependent turn task).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wake_on_exit_failure_message_is_not_an_exit_code() -> anyhow::Result<()> {
+    let (session, turn) = make_session_and_context().await;
+    let session = Arc::new(session);
+    let turn = Arc::new(turn);
+
+    // Occupy the session deterministically so the wake-up message is injected
+    // into pending input rather than triggering a real (network-dependent)
+    // turn task.
+    session
+        .spawn_task(Arc::clone(&turn), Vec::new(), IdleBlockerTask)
+        .await;
+    assert!(session.active_turn.lock().await.is_some());
+
+    let call_id = "wake-on-exit-failure-busy";
+    spawn_and_fail_background_process(&session, &turn, call_id).await?;
+
+    let pending_text = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let pending = session
+                .input_queue
+                .get_pending_input(&session.active_turn)
+                .await;
+            for item in pending {
+                if let TurnInput::ResponseItem(ResponseItem::Message { role, content, .. }) = item
+                    && role == "user"
+                {
+                    for part in content {
+                        if let ContentItem::InputText { text } = part
+                            && text.contains("Background task")
+                        {
+                            return text;
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for the wake-up message to be injected");
+
+    assert!(
+        pending_text.contains("finished with a failure"),
+        "expected the failure wake-up message to say 'a failure'; got: {pending_text:?}"
+    );
+    assert!(
+        !pending_text.contains("finished with exit code"),
+        "failure wake-up message should not claim an exit code; got: {pending_text:?}"
+    );
+
+    session.abort_all_tasks(TurnAbortReason::Interrupted).await;
     Ok(())
 }
