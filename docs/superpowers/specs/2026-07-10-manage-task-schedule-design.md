@@ -36,19 +36,28 @@ Codex CLI 目前欠缺兩個能力,兩者都參考 Claude Code(`Bash` background
 
 - **工具分派管線**:`codex-rs/tools`(引擎無關的 `ToolSpec`/`ToolDefinition`/`ToolExecutor`)+ `codex-rs/core/src/tools/`(`ToolRegistry`、`ToolRouter`、`handlers/*.rs`)。新增內建工具的標準流程:寫 `*_spec.rs`(schema)+ 對應 handler 實作 `CoreToolRuntime`,在 `tools/spec_plan.rs::build_tool_router` 與 `tools/registry.rs` 註冊,並用 `Feature` gate。
 - **`unified_exec`(`core/src/unified_exec/`)**:已經是一個成熟的背景進程管理器——`ProcessStore`、`spawn_exit_watcher`(進程結束時送 `EventMsg::ExecCommandEnd`)、`list_processes()`、`terminate_background_terminal()`,以及 TUI 的 `/ps`、`/stop`、`UnifiedExecFooter` 呈現。這是 ManageTask 的地基,但其語意是「互動式 PTY session,靠 `session_id`/`write_stdin` 輪詢」,與 ManageTask 想要的「單次背景批次任務,靠 `task_id` 查完成狀態」語意不完全一致,且目前的完成通知只在有 turn 在監聽時才有意義,不會主動喚醒已 idle 的 session。
-- **`InterAgentCommunication` mailbox(`core/src/session/input_queue.rs`、`core/src/agent/control/execution.rs::op_starts_turn`)**:目前用於子 agent 完成時通知父 thread——`trigger_turn: true` 會在 thread idle 時直接開新 turn,`trigger_turn: false` 則靜靜排入 mailbox,等下一個 turn 開始時才附帶出現。這正是 ManageTask 與 Schedule 都需要的「背景工作完成 → 主動注入、必要時喚醒 idle session」機制,已在生產環境驗證過(子 agent 完成通知),可直接重用而不必發明新協定。
+- **`InterAgentCommunication` mailbox(`core/src/session/input_queue.rs`、`core/src/agent/control/execution.rs::op_starts_turn`)**:目前用於子 agent 完成時通知父 thread——`trigger_turn: true` 會在 thread idle 時直接開新 turn,`trigger_turn: false` 則靜靜排入 mailbox,等下一個 turn 開始時才附帶出現。**初稿曾打算直接重用這個機制,但經 `codex review` 審查後確認不適用**(見 2.1):它送出的內容會被序列化成 `ResponseItem::AgentMessage`(agent 對 agent 的通訊信封),不是真正的使用者訊息。
+- **`CodexThread::try_start_turn_if_idle` / `inject_user_message_without_turn`(`core/src/codex_thread.rs:319`、`:455`)**:這才是 ManageTask/Schedule 真正該用的一對函式。`try_start_turn_if_idle(items)` 的文件明確寫著「the required entry point for extensions that want to launch model-visible work」——只有在 thread 真正 idle(無進行中 turn、無排隊 turn、非 Plan mode)時才會啟動新 turn,若被拒絕會把 `items` 原封不動退回供呼叫端決定如何處理。`inject_user_message_without_turn(message)` 建構真正的 `ResponseItem::Message{ role: "user", ... }` 並只登記進歷史、不啟動新 turn。兩者組合起來正好對應「idle 就開新 turn,忙碌就排入下一個 turn」的需求,且產生的是貨真價實的使用者訊息。
 - **`sleep` 工具與 `TimeProvider`**:`core/src/tools/handlers/sleep.rs` 提供可注入的 `TimeProvider` trait 與 `tokio::select!` 對 `activity_rx` 監聽提早喚醒的模式,是計時器實作與測試的良好範例,但它會**阻塞目前 turn**,不適合直接拿來做 Schedule(Schedule 需要釋放目前 turn,獨立於 turn 之外之後觸發)。
 - **`Feature` 註冊表(`codex-rs/features`)**:`Feature` enum + `FeatureSpec{ id, key, stage, default_enabled }`,新功能建議從 `Stage::UnderDevelopment` 開始。
 - **AGENTS.md 規範**:盡量不要把新邏輯堆進 `core/`,優先放到新 crate 或既有非 core crate;所有注入到模型 context 的片段需在 `core/context` 實作 `ContextualUserFragment`;agent 邏輯變更需要 `core/suite` 整合測試;單次變更的 diff 建議控制在 ~800 行內(複雜邏輯 500 行內),過大應分階段。
 
-結論:沒有找到跟 Schedule 完全對應的既有機制(需要新建);ManageTask 則有 `unified_exec` 這個 90% 現成的地基,加上 mailbox 喚醒機制,可以用「薄封裝」的方式組出來。
+結論:沒有找到跟 Schedule 完全對應的既有機制(需要新建);ManageTask 則有 `unified_exec` 這個 90% 現成的地基,加上下方 2.1 節的喚醒機制,可以用「薄封裝」的方式組出來。
+
+### 2.1 `codex review` 發現的設計錯誤:不可用 `InterAgentCommunication` 送結果
+
+規格初稿提交後,依使用者要求用 `codex review --commit <sha>` 對這份文件做了一次審查,抓到一個 P1 等級的實質設計錯誤:
+
+> `Op::InterAgentCommunication` 會被持久化、回放成 `ResponseItem::AgentMessage`(`InterAgentCommunication::to_model_input_item()`),所以模型看到的會是一個 agent 通訊信封,而不是使用者訊息。這會改變每一個排程 prompt 的 turn 語意——例如一個提醒 prompt 會以 `/root -> /root` 的 agent 通訊格式出現,而不是使用者輸入——並可能繞過只認真實使用者/contextual-user 訊息的程式路徑(`core/src/context_manager/history.rs::is_user_turn_boundary` 明確只認 `role == "user"` 的 `Message`)。
+
+跟進調查後確認 `CodexThread::try_start_turn_if_idle` + `inject_user_message_without_turn` 是更正確的既有機制(見上方條列),已據此修正第 4、5、6 節的設計。
 
 ## 3. 架構總覽
 
-兩個功能都是新的 tool family,走現有的工具分派管線;兩者都透過 `InterAgentCommunication{trigger_turn: true}` mailbox 機制把背景結果送回原始 thread;兩者都各自用獨立的 `Feature` key gate,起始於 `Stage::UnderDevelopment`,可各自獨立開關上線。
+兩個功能都是新的 tool family,走現有的工具分派管線;兩者都透過 `CodexThread::try_start_turn_if_idle`(idle 時)/ `inject_user_message_without_turn`(忙碌時排入下一個 turn)把背景結果送回原始 thread,產生真正的 `role: "user"` 訊息;兩者都各自用獨立的 `Feature` key gate,起始於 `Stage::UnderDevelopment`,可各自獨立開關上線。
 
-- **ManageTask**:薄封裝(facade)在既有 `UnifiedExecProcessManager` 之上(`tty=false`),只新增(a)乾淨、非 PTY 語意的工具 schema,(b)在既有 `spawn_exit_watcher` 上加一層 mailbox 喚醒裝飾器。
-- **Schedule**:全新的小型 crate,持有自己的 `ScheduleStore`,用 `tokio::spawn` + 可注入的 `TimeProvider` 實作一次性延遲計時器,觸發時走同一條 mailbox 喚醒路徑。
+- **ManageTask**:薄封裝(facade)在既有 `UnifiedExecProcessManager` 之上(`tty=false`),只新增(a)乾淨、非 PTY 語意的工具 schema,(b)在既有 `spawn_exit_watcher` 上加一層喚醒裝飾器,呼叫 `try_start_turn_if_idle`/`inject_user_message_without_turn`。
+- **Schedule**:全新的小型 crate,持有自己的 `ScheduleStore`,用 `tokio::spawn` + 可注入的 `TimeProvider` 實作一次性延遲計時器,觸發時走同一條喚醒路徑。
 
 ## 4. ManageTask 設計
 
@@ -66,8 +75,7 @@ Codex CLI 目前欠缺兩個能力,兩者都參考 Claude Code(`Bash` background
 - `manage_task_start`:呼叫既有 `UnifiedExecProcessManager::spawn`(`tty=false`),沿用現有的 `ExecParams`/orchestrator/sandbox/approval 流程——「背景執行」完全不影響是否需要批准。回傳的 `process_id` 直接作為 `task_id`。
 - `manage_task_list` / `manage_task_output`:讀既有 `list_processes()` 與 process 的輸出緩衝(唯讀窺視,不寫入 stdin)。
 - `manage_task_stop`:呼叫既有 `terminate_background_terminal(process_id)`。
-- **唯一新邏輯**:在既有 `spawn_exit_watcher` 上加一個 `WakePolicy` 裝飾器。進程結束時,除了照常送 `EventMsg::ExecCommandEnd`,額外送出 `Op::InterAgentCommunication{ trigger_turn: true, content: "背景任務 <task_id>(`<command>`)已結束,exit code = <N>。<截斷過的輸出摘要>" }` 回到發起該任務的 thread。
-- 是否直接重用 `InterAgentCommunication`(其 `AgentPath` 語意原本是為多 agent 通訊設計)、或改為新增一個更輕量的專用 `Op` 變體,列為實作計畫階段的開放問題(見第 8 節)。
+- **唯一新邏輯**:在既有 `spawn_exit_watcher` 上加一個喚醒裝飾器。進程結束時,除了照常送 `EventMsg::ExecCommandEnd`,額外組出結果文字「背景任務 <task_id>(`<command>`)已結束,exit code = <N>。<截斷過的輸出摘要>」,先呼叫發起該任務之 thread 的 `try_start_turn_if_idle([message])`;若因 thread 忙碌被拒絕,改呼叫 `inject_user_message_without_turn(message)` 排入下一個 turn。
 
 ### 4.3 資源限制與 TUI
 
@@ -90,7 +98,7 @@ Codex CLI 目前欠缺兩個能力,兩者都參考 Claude Code(`Bash` background
 ### 5.2 元件(新 crate,暫名 `codex-rs/schedule`)
 
 - `ScheduleStore`:`schedule_id → { thread_id, prompt, fire_at, cancel_token }`,由 `Session`/`CodexThread` 持有,結構比照 `unified_exec` 的 `ProcessStore`。
-- `spawn_schedule_timer(session, thread_id, prompt, delay)`:`tokio::spawn` 一個 task,`tokio::select!` 在 `time_provider.sleep(delay)`(沿用 `sleep` 工具的可注入 `TimeProvider` 模式,測試時可用假時鐘)與 `cancel_token.cancelled()` 之間等待。觸發(非取消)時,送出 `Op::InterAgentCommunication{ trigger_turn: true, content: prompt }` 到原始 thread——與 ManageTask 共用同一條喚醒路徑。
+- `spawn_schedule_timer(session, thread_id, prompt, delay)`:`tokio::spawn` 一個 task,`tokio::select!` 在 `time_provider.sleep(delay)`(沿用 `sleep` 工具的可注入 `TimeProvider` 模式,測試時可用假時鐘)與 `cancel_token.cancelled()` 之間等待。觸發(非取消)時,呼叫原始 thread 的 `try_start_turn_if_idle([prompt])`;若被拒絕則改用 `inject_user_message_without_turn(prompt)` 排入下一個 turn——與 ManageTask 共用同一條喚醒路徑。
 
 ### 5.3 限制與 TUI
 
@@ -102,10 +110,10 @@ Codex CLI 目前欠缺兩個能力,兩者都參考 Claude Code(`Bash` background
 ## 6. 共用資料流(喚醒路徑)
 
 1. `manage_task_start` 或 `schedule_prompt` 被呼叫,以發起時的 `thread_id`/`Session` 註冊一筆背景項目(process 或 timer)。
-2. 一個持有 `Arc<Session>` 與原始 thread 參照的 `tokio::spawn` watcher 在背景等待(process exit-watcher 或 timer)。
-3. 完成/觸發時,watcher 組出結果內容(exit code + 截斷輸出,或排程的 prompt 原文),送出 `Op::InterAgentCommunication{ trigger_turn: true, content, ... }` 到該 session 的 submission queue。
-4. `op_starts_turn()` 判斷 `trigger_turn: true`:thread 若 idle,直接以此內容作為新 turn 的起始 user 訊息;若正在跑其他 turn,依既有行為排入 mailbox,下一個 turn 開始時附帶出現。
-5. 模型把 exit code / 排程 prompt 當作一般對話內容看到並繼續處理。
+2. 一個持有 `Arc<CodexThread>` 與原始 thread 參照的 `tokio::spawn` watcher 在背景等待(process exit-watcher 或 timer)。
+3. 完成/觸發時,watcher 組出結果內容(exit code + 截斷輸出,或排程的 prompt 原文)並包成 `ResponseItem::Message{ role: "user", ... }`,呼叫 `thread.try_start_turn_if_idle([item])`。
+4. 若 thread 當下 idle,`try_start_turn_if_idle` 直接以此內容啟動新 turn;若被拒絕(有進行中/排隊中的 turn,或 Plan mode),watcher 改呼叫 `thread.inject_user_message_without_turn(message)`,內容原封不動排入歷史,下一個 turn 開始時自然出現在 context 裡。
+5. 模型把 exit code / 排程 prompt 當作一般的使用者訊息看到並繼續處理,不會出現 agent 通訊信封格式。
 
 ## 7. 錯誤處理
 
@@ -135,9 +143,10 @@ Codex CLI 目前欠缺兩個能力,兩者都參考 Claude Code(`Bash` background
 
 ## 10. 開放問題(留待實作計畫階段解決)
 
-1. ManageTask 的完成通知該直接重用 `InterAgentCommunication`(語意上是為多 agent 通訊設計,`AgentPath` 欄位對單一背景任務略顯多餘),還是新增一個更輕量的專用 `Op` 變體(如 `Op::BackgroundTaskCompleted`)?兩者都能透過 `op_starts_turn` 的既有判斷邏輯喚醒 idle session,差異只在協定的語意乾淨度與未來維護成本。
+1. ~~ManageTask 的完成通知該用 `InterAgentCommunication` 還是專用 `Op`~~——已由 `codex review` 於 2.1 節解決:兩者都不用,改採 `try_start_turn_if_idle`/`inject_user_message_without_turn`。實作時仍需確認 `try_start_turn_if_idle` 對「有排隊中的使用者 turn」與「Plan mode」的拒絕行為是否都適合直接 fallback 到 `inject_user_message_without_turn`,或某些拒絕原因需要不同處理(例如 Plan mode 下或許該直接丟棄或改用其他提示方式)。
 2. `schedule_cancel`/`manage_task_stop` 對已完成/不存在 id 的呼叫,回傳型別化錯誤還是 idempotent 成功,需與現有工具錯誤慣例(參考其他 handler 的既有作法)對齊後決定。
 3. Schedule 延遲上限的實際數值(建議 24 小時起)與是否可由 config 覆寫,待實作時與既有 config 慣例核對。
+4. `try_start_turn_if_idle`/`inject_user_message_without_turn` 目前是否已有 public/pub(crate) 的可見度供新 crate(`codex-rs/schedule`)與 `manage_task` handler 呼叫,或需要調整可見度/新增一層薄介面,待實作時確認。
 
 ## 11. 範圍外(未來可能擴充,不在本次實作)
 
