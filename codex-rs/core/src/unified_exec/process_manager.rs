@@ -466,6 +466,7 @@ impl UnifiedExecProcessManager {
                 deferred_network_approval.clone(),
                 Arc::clone(&transcript),
                 Arc::clone(&initial_exec_command_active),
+                request.wake_on_exit,
             )
             .await;
             Some(InitialExecCommandGuard {
@@ -868,6 +869,7 @@ impl UnifiedExecProcessManager {
         network_approval: Option<DeferredNetworkApproval>,
         transcript: Arc<tokio::sync::Mutex<HeadTailBuffer>>,
         initial_exec_command_active: Arc<AtomicBool>,
+        wake_on_exit: bool,
     ) {
         let entry = ProcessEntry {
             process: Arc::clone(&process),
@@ -880,6 +882,8 @@ impl UnifiedExecProcessManager {
             network_approval,
             session: Arc::downgrade(&context.session),
             last_used: started_at,
+            transcript: transcript.clone(),
+            wake_on_exit,
         };
         let pruned_entry = {
             let mut store = self.process_store.lock().await;
@@ -904,6 +908,7 @@ impl UnifiedExecProcessManager {
             process_id,
             transcript,
             started_at,
+            wake_on_exit,
         );
     }
 

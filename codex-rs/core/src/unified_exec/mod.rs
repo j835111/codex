@@ -50,6 +50,8 @@ mod process;
 mod process_manager;
 mod process_state;
 
+use head_tail_buffer::HeadTailBuffer;
+
 pub(crate) fn set_deterministic_process_ids_for_tests(enabled: bool) {
     process_manager::set_deterministic_process_ids_for_tests(enabled);
 }
@@ -107,6 +109,7 @@ pub(crate) struct ExecCommandRequest {
     pub additional_permissions_preapproved: bool,
     pub justification: Option<String>,
     pub prefix_rule: Option<Vec<String>>,
+    pub wake_on_exit: bool,
 }
 
 #[derive(Debug)]
@@ -163,6 +166,8 @@ struct ProcessEntry {
     network_approval: Option<DeferredNetworkApproval>,
     session: Weak<Session>,
     last_used: tokio::time::Instant,
+    transcript: Arc<tokio::sync::Mutex<HeadTailBuffer>>,
+    wake_on_exit: bool,
 }
 
 pub(crate) fn clamp_yield_time(yield_time_ms: u64) -> u64 {

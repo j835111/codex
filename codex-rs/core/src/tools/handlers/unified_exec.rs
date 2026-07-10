@@ -45,6 +45,12 @@ pub(crate) struct ExecCommandArgs {
     justification: Option<String>,
     #[serde(default)]
     prefix_rule: Option<Vec<String>>,
+    /// Internal-only: true when this exec was started by `manage_task_start` and
+    /// should proactively deliver its exit code as a new user turn. Never part of
+    /// the model-visible `exec_command` tool schema — only ManageTask's handler
+    /// sets this by constructing the JSON payload directly.
+    #[serde(default)]
+    pub(crate) wake_on_exit: bool,
 }
 
 #[derive(Debug, Deserialize)]
