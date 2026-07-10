@@ -153,3 +153,4 @@ Codex CLI 目前欠缺兩個能力,兩者都參考 Claude Code(`Bash` background
 - 跨 process 持久化的排程(真正的 daemon/OS cron)。
 - Schedule 的重複性(cron)排程。
 - ManageTask 的互動式輸入(stdin)支援——目前僅涵蓋「丟命令、等結果」的批次語意。
+- **TUI 呈現(`/schedules` 指令、footer 倒數提示、ManageTask 於 `/ps` 中的 `[task]` 標籤)**——實作計畫階段(見 `docs/superpowers/plans/2026-07-10-manage-task.md`、`2026-07-10-schedule.md`)撰寫時發現,這部分需要額外的協定層級調查(例如 Schedule 目前完全沒有對應的 `EventMsg`/app-server RPC 可以讓 TUI 得知排程狀態,需要新增協定事件與 RPC,而非單純加一個 slash command;ManageTask 是否能在既有 `ExecCommandBegin` 事件中區分「由 manage_task_start 觸發」也未確認),精確度不足以在未經驗證的情況下寫出可靠的實作步驟,因此延後為後續計畫,不在本次兩份計畫中實作。ManageTask/Schedule 的核心工具功能(啟動、查詢、停止、主動喚醒)不受影響,只是使用者在 TUI 中暫時看不到專屬的排程/任務列表(ManageTask 的背景 process 仍會出現在既有 `/ps` 輸出中,只是沒有專屬標籤)。
