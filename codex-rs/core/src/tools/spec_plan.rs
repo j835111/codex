@@ -34,6 +34,7 @@ use crate::tools::handlers::WriteStdinHandler;
 use crate::tools::handlers::agent_jobs::ReportAgentJobResultHandler;
 use crate::tools::handlers::agent_jobs::SpawnAgentsOnCsvHandler;
 use crate::tools::handlers::extension_tools::ExtensionToolAdapter;
+use crate::tools::handlers::manage_task::ManageTaskStartHandler;
 use crate::tools::handlers::multi_agents::CloseAgentHandler;
 use crate::tools::handlers::multi_agents::ResumeAgentHandler;
 use crate::tools::handlers::multi_agents::SendInputHandler;
@@ -739,6 +740,10 @@ fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut
         {
             planned_tools.add(SleepHandler);
         }
+    }
+
+    if environment_mode.has_environment() && features.enabled(Feature::ManageTask) {
+        planned_tools.add(ManageTaskStartHandler);
     }
 
     if tool_suggest_enabled(turn_context)

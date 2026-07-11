@@ -19,6 +19,7 @@ use core_test_support::test_codex::test_codex;
 use core_test_support::test_codex::turn_permission_fields;
 use core_test_support::wait_for_event;
 use core_test_support::wait_for_event_match;
+use core_test_support::wait_for_event_with_timeout;
 use serde_json::json;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -116,5 +117,99 @@ async fn wake_on_exit_starts_a_new_turn_with_exit_code() -> Result<()> {
     .await;
     assert!(matches!(assistant_event, EventMsg::AgentMessage(_)));
 
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn manage_task_start_returns_task_id_without_blocking_turn() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    skip_if_sandbox!(Ok(()));
+
+    let server = start_mock_server().await;
+    let mut builder = test_codex().with_config(|config| {
+        config
+            .features
+            .enable(Feature::UnifiedExec)
+            .expect("test config should allow feature update");
+        config
+            .features
+            .enable(Feature::ManageTask)
+            .expect("test config should allow feature update");
+    });
+    let TestCodex { codex, cwd, .. } = builder.build_with_auto_env(&server).await?;
+    let (sandbox_policy, permission_profile) =
+        turn_permission_fields(PermissionProfile::Disabled, cwd.path());
+
+    let call_id = "manage-task-start-test";
+    let args = json!({ "command": "sleep 60" });
+
+    mount_sse_sequence(
+        &server,
+        vec![
+            // Turn 1: model starts the background task.
+            sse(vec![
+                ev_response_created("resp-1"),
+                ev_function_call(call_id, "manage_task_start", &serde_json::to_string(&args)?),
+                ev_completed("resp-1"),
+            ]),
+            // Turn 1 (continued): model acknowledges the task started and ends
+            // the turn without waiting for the (still-running) background
+            // process — that's the "without blocking the turn" this test name
+            // promises.
+            sse(vec![
+                ev_response_created("resp-2"),
+                ev_assistant_message("msg-2", "started the background task"),
+                ev_completed("resp-2"),
+            ]),
+        ],
+    )
+    .await;
+
+    codex
+        .submit(Op::UserInput {
+            items: vec![UserInput::Text {
+                text: "start a long-running background task".into(),
+                text_elements: Vec::new(),
+            }],
+            final_output_json_schema: None,
+            responsesapi_client_metadata: None,
+            additional_context: Default::default(),
+            thread_settings: codex_protocol::protocol::ThreadSettingsOverrides {
+                approval_policy: Some(AskForApproval::Never),
+                sandbox_policy: Some(sandbox_policy),
+                permission_profile,
+                ..Default::default()
+            },
+        })
+        .await?;
+
+    // Assert the underlying exec pipeline was actually reached (not just that
+    // some turn-ending event eventually showed up): `manage_task_start` must
+    // delegate into the same `ExecCommandBegin`/`process_id` machinery that
+    // `exec_command` uses, tagged with a live process_id, and it must not have
+    // routed through `intercept_apply_patch`'s early-return path.
+    let begin_event = wait_for_event_match(&codex, |msg| match msg {
+        EventMsg::ExecCommandBegin(ev) if ev.call_id == call_id => Some(ev.clone()),
+        _ => None,
+    })
+    .await;
+    assert!(
+        begin_event.process_id.is_some(),
+        "manage_task_start should start a real background process with a process_id"
+    );
+
+    // A generous timeout here: this turn needs a second round-trip to the
+    // (mocked) model after the background task starts, and CI/sandboxed
+    // environments can be slow enough that the default ~10s budget used by
+    // `wait_for_event` is occasionally too tight.
+    let turn_complete = wait_for_event_with_timeout(
+        &codex,
+        |msg| matches!(msg, EventMsg::TurnComplete(_)),
+        std::time::Duration::from_secs(30),
+    )
+    .await;
+    assert!(matches!(turn_complete, EventMsg::TurnComplete(_)));
+
+    codex.submit(Op::CleanBackgroundTerminals).await?;
     Ok(())
 }
