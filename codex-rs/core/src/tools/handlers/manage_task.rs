@@ -76,7 +76,7 @@ impl ToolExecutor<ToolInvocation> for ManageTaskStartHandler {
                     // `task_id` for. Surface the real result (exit code + output)
                     // instead of discarding it behind a generic error — `output`
                     // already carries the command's actual bytes and exit code.
-                    let output_text = String::from_utf8_lossy(&output.raw_output).to_string();
+                    let output_text = output.truncated_output(output.model_output_max_tokens());
                     Ok(boxed_tool_output(FunctionToolOutput::from_text(
                         json!({
                             "status": "exited",
