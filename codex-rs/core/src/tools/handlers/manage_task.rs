@@ -64,18 +64,30 @@ impl ToolExecutor<ToolInvocation> for ManageTaskStartHandler {
             let output = ExecCommandHandler::default()
                 .handle_call(invocation)
                 .await?;
-            let task_id = output.process_id.ok_or_else(|| {
-                FunctionCallError::RespondToModel(
-                    "background task exited immediately; no task_id available. Check the output \
-                    already returned instead of polling."
-                        .to_string(),
-                )
-            })?;
 
-            Ok(boxed_tool_output(FunctionToolOutput::from_text(
-                json!({ "task_id": task_id.to_string() }).to_string(),
-                Some(true),
-            )))
+            match output.process_id {
+                Some(task_id) => Ok(boxed_tool_output(FunctionToolOutput::from_text(
+                    json!({ "task_id": task_id.to_string() }).to_string(),
+                    Some(true),
+                ))),
+                None => {
+                    // The command already finished within the exec yield window, so
+                    // there is no still-running process to hand back a pollable
+                    // `task_id` for. Surface the real result (exit code + output)
+                    // instead of discarding it behind a generic error — `output`
+                    // already carries the command's actual bytes and exit code.
+                    let output_text = String::from_utf8_lossy(&output.raw_output).to_string();
+                    Ok(boxed_tool_output(FunctionToolOutput::from_text(
+                        json!({
+                            "status": "exited",
+                            "exit_code": output.exit_code,
+                            "output": output_text,
+                        })
+                        .to_string(),
+                        Some(true),
+                    )))
+                }
+            }
         })
     }
 }
