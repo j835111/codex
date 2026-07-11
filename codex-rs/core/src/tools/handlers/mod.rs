@@ -9,6 +9,8 @@ mod get_context_remaining;
 pub(crate) mod get_context_remaining_spec;
 mod list_available_plugins_to_install;
 pub(crate) mod list_available_plugins_to_install_spec;
+pub(crate) mod manage_task;
+pub(crate) mod manage_task_spec;
 mod mcp;
 mod mcp_resource;
 pub(crate) mod mcp_resource_spec;
