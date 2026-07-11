@@ -112,6 +112,20 @@ pub(crate) struct ExecCommandRequest {
     pub wake_on_exit: bool,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct ManageTaskEntry {
+    pub(crate) process_id: i32,
+    pub(crate) command: String,
+    pub(crate) running: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ManageTaskStatus {
+    pub(crate) running: bool,
+    pub(crate) exit_code: Option<i32>,
+    pub(crate) aggregated_output: String,
+}
+
 #[derive(Debug)]
 pub(crate) struct WriteStdinRequest<'a> {
     pub process_id: i32,

@@ -852,6 +852,89 @@ async fn completed_pipe_commands_preserve_exit_code() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_all_processes_includes_exited_entries() -> anyhow::Result<()> {
+    let (session, turn) = test_session_and_turn().await;
+    let manager = UnifiedExecProcessManager::default();
+    let process_id = manager.allocate_process_id().await;
+    #[allow(deprecated)]
+    let cwd = turn.cwd.clone();
+    let request = test_exec_request(
+        &turn,
+        vec!["bash".to_string(), "-lc".to_string(), "true".to_string()],
+        cwd.clone(),
+        shell_env(),
+    );
+
+    let process = Arc::new(
+        manager
+            .open_session_with_prepared_exec_env(
+                process_id,
+                &request,
+                /*tty*/ false,
+                Box::new(NoopSpawnLifecycle),
+                turn.environments
+                    .primary()
+                    .expect("turn environment")
+                    .environment
+                    .as_ref(),
+            )
+            .await?,
+    );
+
+    if !process.has_exited() {
+        let exit_signal = process.cancellation_token();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), exit_signal.cancelled())
+                .await
+                .is_ok(),
+            "process did not report exit within timeout"
+        );
+    }
+    assert!(process.has_exited());
+    assert_eq!(process.exit_code(), Some(0));
+
+    // Register the (now-exited) process the way a real background
+    // (`wake_on_exit: true`) entry stays registered after it exits, so that
+    // `list_all_processes`/`process_status` have a real exited `ProcessEntry`
+    // to read from the store.
+    let entry = ProcessEntry {
+        process: Arc::clone(&process),
+        call_id: "call-list-all-processes".to_string(),
+        process_id,
+        cwd: cwd.clone().into(),
+        initial_exec_command_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        hook_command: "true".to_string(),
+        tty: false,
+        network_approval: None,
+        session: Arc::downgrade(&session),
+        last_used: Instant::now(),
+        transcript: Arc::new(tokio::sync::Mutex::new(HeadTailBuffer::default())),
+        wake_on_exit: false,
+    };
+    manager
+        .process_store
+        .lock()
+        .await
+        .processes
+        .insert(process_id, entry);
+
+    let all = manager.list_all_processes().await;
+    assert!(
+        all.iter().any(|entry| !entry.running),
+        "expected at least one exited entry, got: {all:?}"
+    );
+
+    let status = manager
+        .process_status(process_id)
+        .await
+        .expect("status should exist for a known process_id");
+    assert!(!status.running, "expected process_status to report exited");
+    assert_eq!(status.exit_code, Some(0));
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unified_exec_uses_remote_exec_server_when_configured() -> anyhow::Result<()> {
     skip_if_sandbox!(Ok(()));
     skip_if_no_remote_env!(Ok(()));
