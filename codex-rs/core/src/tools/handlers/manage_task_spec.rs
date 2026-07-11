@@ -42,3 +42,60 @@ pub(crate) fn create_manage_task_start_tool() -> ToolSpec {
         output_schema: None,
     })
 }
+
+pub(crate) fn create_manage_task_list_tool() -> ToolSpec {
+    ToolSpec::Function(ResponsesApiTool {
+        name: "manage_task_list".to_string(),
+        description: "List all background tasks started with manage_task_start in this \
+            session, including whether each is still running."
+            .to_string(),
+        strict: false,
+        defer_loading: None,
+        parameters: JsonSchema::object(BTreeMap::new(), Some(Vec::new()), Some(false.into())),
+        output_schema: None,
+    })
+}
+
+pub(crate) fn create_manage_task_output_tool() -> ToolSpec {
+    let properties = BTreeMap::from([(
+        "task_id".to_string(),
+        JsonSchema::string(Some(
+            "The task_id returned by manage_task_start.".to_string(),
+        )),
+    )]);
+    ToolSpec::Function(ResponsesApiTool {
+        name: "manage_task_output".to_string(),
+        description: "Get the current status and output of a background task, whether it is \
+            still running or has finished. Does not wait for the task to finish."
+            .to_string(),
+        strict: false,
+        defer_loading: None,
+        parameters: JsonSchema::object(
+            properties,
+            Some(vec!["task_id".to_string()]),
+            Some(false.into()),
+        ),
+        output_schema: None,
+    })
+}
+
+pub(crate) fn create_manage_task_stop_tool() -> ToolSpec {
+    let properties = BTreeMap::from([(
+        "task_id".to_string(),
+        JsonSchema::string(Some(
+            "The task_id returned by manage_task_start.".to_string(),
+        )),
+    )]);
+    ToolSpec::Function(ResponsesApiTool {
+        name: "manage_task_stop".to_string(),
+        description: "Stop a running background task.".to_string(),
+        strict: false,
+        defer_loading: None,
+        parameters: JsonSchema::object(
+            properties,
+            Some(vec!["task_id".to_string()]),
+            Some(false.into()),
+        ),
+        output_schema: None,
+    })
+}
