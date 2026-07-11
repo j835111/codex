@@ -400,7 +400,7 @@ impl ToolOutput for ExecCommandToolOutput {
 }
 
 impl ExecCommandToolOutput {
-    fn model_output_max_tokens(&self) -> usize {
+    pub(crate) fn model_output_max_tokens(&self) -> usize {
         resolve_max_tokens(self.max_output_tokens).min(self.truncation_policy.token_budget())
     }
 
