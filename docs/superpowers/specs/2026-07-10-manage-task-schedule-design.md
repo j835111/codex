@@ -1,6 +1,6 @@
 # ManageTask + Schedule 設計文件
 
-- Status: Draft, approved by user, pending implementation plan
+- Status: ManageTask implemented; Schedule pending
 - Date: 2026-07-10
 - Scope: `codex-rs` (core, tools, features, tui)
 

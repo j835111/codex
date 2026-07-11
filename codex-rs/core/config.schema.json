@@ -548,6 +548,9 @@
             "local_thread_store_compression": {
               "type": "boolean"
             },
+            "manage_task": {
+              "type": "boolean"
+            },
             "memories": {
               "type": "boolean"
             },
@@ -4918,6 +4921,9 @@
           "type": "boolean"
         },
         "local_thread_store_compression": {
+          "type": "boolean"
+        },
+        "manage_task": {
           "type": "boolean"
         },
         "memories": {
