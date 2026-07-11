@@ -315,3 +315,172 @@ async fn manage_task_start_surfaces_output_for_fast_finishing_command() -> Resul
 
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn manage_task_list_output_and_stop_round_trip() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    skip_if_sandbox!(Ok(()));
+
+    let server = start_mock_server().await;
+    let mut builder = test_codex().with_config(|config| {
+        config
+            .features
+            .enable(Feature::UnifiedExec)
+            .expect("test config should allow feature update");
+        config
+            .features
+            .enable(Feature::ManageTask)
+            .expect("test config should allow feature update");
+    });
+    let TestCodex { codex, cwd, .. } = builder.build_with_auto_env(&server).await?;
+    let (sandbox_policy, permission_profile) =
+        turn_permission_fields(PermissionProfile::Disabled, cwd.path());
+
+    // Turn 1: start a long-running background task so there is something
+    // real to list/inspect/stop in turn 2. We read the live `process_id`
+    // straight off the `ExecCommandBegin` event (the same way
+    // `manage_task_start_returns_task_id_without_blocking_turn` does) so
+    // that turn 2 can call `manage_task_stop` with the *real* task_id
+    // instead of needing the mock harness to thread one tool call's output
+    // into another tool call's arguments within the same mocked turn.
+    let start_call_id = "list-output-stop-start";
+    let start_args = json!({ "command": "sleep 60" });
+
+    mount_sse_sequence(
+        &server,
+        vec![
+            sse(vec![
+                ev_response_created("resp-1"),
+                ev_function_call(
+                    start_call_id,
+                    "manage_task_start",
+                    &serde_json::to_string(&start_args)?,
+                ),
+                ev_completed("resp-1"),
+            ]),
+            sse(vec![
+                ev_response_created("resp-2"),
+                ev_assistant_message("msg-2", "started the background task"),
+                ev_completed("resp-2"),
+            ]),
+        ],
+    )
+    .await;
+
+    codex
+        .submit(Op::UserInput {
+            items: vec![UserInput::Text {
+                text: "start a background task".into(),
+                text_elements: Vec::new(),
+            }],
+            final_output_json_schema: None,
+            responsesapi_client_metadata: None,
+            additional_context: Default::default(),
+            thread_settings: codex_protocol::protocol::ThreadSettingsOverrides {
+                approval_policy: Some(AskForApproval::Never),
+                sandbox_policy: Some(sandbox_policy.clone()),
+                permission_profile: permission_profile.clone(),
+                ..Default::default()
+            },
+        })
+        .await?;
+
+    let begin_event = wait_for_event_match(&codex, |msg| match msg {
+        EventMsg::ExecCommandBegin(ev) if ev.call_id == start_call_id => Some(ev.clone()),
+        _ => None,
+    })
+    .await;
+    let task_id = begin_event
+        .process_id
+        .expect("manage_task_start should start a real background process with a process_id")
+        .to_string();
+
+    let _turn_one_complete = wait_for_event_with_timeout(
+        &codex,
+        |msg| matches!(msg, EventMsg::TurnComplete(_)),
+        std::time::Duration::from_secs(30),
+    )
+    .await;
+
+    // Turn 2: list the running tasks and stop the one we just started, both
+    // in the same turn. Since `task_id` above is already known ahead of
+    // time, `manage_task_stop`'s arguments are literal JSON rather than
+    // something threaded through from `manage_task_list`'s output, sidestepping
+    // any question of whether the mock harness can resolve one tool call's
+    // output into another tool call's arguments within a single mocked turn.
+    let list_call_id = "list-output-stop-list";
+    let stop_call_id = "list-output-stop-stop";
+    let stop_args = json!({ "task_id": task_id });
+
+    let response_mock = mount_sse_sequence(
+        &server,
+        vec![
+            sse(vec![
+                ev_response_created("resp-3"),
+                ev_function_call(list_call_id, "manage_task_list", "{}"),
+                ev_function_call(stop_call_id, "manage_task_stop", &stop_args.to_string()),
+                ev_completed("resp-3"),
+            ]),
+            sse(vec![
+                ev_response_created("resp-4"),
+                ev_assistant_message("msg-4", "listed and stopped"),
+                ev_completed("resp-4"),
+            ]),
+        ],
+    )
+    .await;
+
+    codex
+        .submit(Op::UserInput {
+            items: vec![UserInput::Text {
+                text: "list background tasks and stop the running one".into(),
+                text_elements: Vec::new(),
+            }],
+            final_output_json_schema: None,
+            responsesapi_client_metadata: None,
+            additional_context: Default::default(),
+            thread_settings: codex_protocol::protocol::ThreadSettingsOverrides {
+                approval_policy: Some(AskForApproval::Never),
+                sandbox_policy: Some(sandbox_policy),
+                permission_profile,
+                ..Default::default()
+            },
+        })
+        .await?;
+
+    let _turn_two_complete = wait_for_event_with_timeout(
+        &codex,
+        |msg| matches!(msg, EventMsg::TurnComplete(_)),
+        std::time::Duration::from_secs(30),
+    )
+    .await;
+
+    let list_output_text = response_mock
+        .function_call_output_text(list_call_id)
+        .expect("missing function_call_output text for manage_task_list call");
+    let list_parsed: serde_json::Value = serde_json::from_str(&list_output_text)
+        .expect("manage_task_list output should be JSON");
+    let entries = list_parsed
+        .as_array()
+        .expect("manage_task_list output should be a JSON array");
+    assert!(
+        entries.iter().any(|entry| {
+            entry.get("task_id").and_then(serde_json::Value::as_str) == Some(task_id.as_str())
+        }),
+        "expected manage_task_list to include the started task: {list_parsed}"
+    );
+
+    let stop_output_text = response_mock
+        .function_call_output_text(stop_call_id)
+        .expect("missing function_call_output text for manage_task_stop call");
+    let stop_parsed: serde_json::Value = serde_json::from_str(&stop_output_text)
+        .expect("manage_task_stop output should be JSON");
+    assert_eq!(
+        stop_parsed.get("stopped").and_then(serde_json::Value::as_bool),
+        Some(true),
+        "expected manage_task_stop to report the task as stopped: {stop_parsed}"
+    );
+
+    codex.submit(Op::CleanBackgroundTerminals).await?;
+    Ok(())
+}

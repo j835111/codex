@@ -4,12 +4,18 @@ use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
 use crate::tools::context::boxed_tool_output;
 use crate::tools::handlers::ExecCommandHandler;
+use crate::tools::handlers::manage_task_spec::create_manage_task_list_tool;
+use crate::tools::handlers::manage_task_spec::create_manage_task_output_tool;
 use crate::tools::handlers::manage_task_spec::create_manage_task_start_tool;
+use crate::tools::handlers::manage_task_spec::create_manage_task_stop_tool;
 use crate::tools::handlers::parse_arguments;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
+use crate::unified_exec::DEFAULT_MAX_OUTPUT_TOKENS;
 use codex_tools::ToolName;
 use codex_tools::ToolSpec;
+use codex_utils_output_truncation::TruncationPolicy;
+use codex_utils_output_truncation::formatted_truncate_text;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -93,3 +99,149 @@ impl ToolExecutor<ToolInvocation> for ManageTaskStartHandler {
 }
 
 impl CoreToolRuntime for ManageTaskStartHandler {}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManageTaskIdArgs {
+    task_id: String,
+}
+
+fn parse_task_id(raw: &str) -> Result<i32, FunctionCallError> {
+    raw.parse::<i32>()
+        .map_err(|_| FunctionCallError::RespondToModel(format!("unknown task_id: {raw}")))
+}
+
+pub struct ManageTaskListHandler;
+
+impl ToolExecutor<ToolInvocation> for ManageTaskListHandler {
+    fn tool_name(&self) -> ToolName {
+        ToolName::plain("manage_task_list")
+    }
+
+    fn spec(&self) -> ToolSpec {
+        create_manage_task_list_tool()
+    }
+
+    fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
+        Box::pin(async move {
+            let entries = invocation
+                .session
+                .services
+                .unified_exec_manager
+                .list_all_processes()
+                .await;
+            let payload: Vec<_> = entries
+                .into_iter()
+                .map(|entry| {
+                    json!({
+                        "task_id": entry.process_id.to_string(),
+                        "command": entry.command,
+                        "status": if entry.running { "running" } else { "exited" },
+                    })
+                })
+                .collect();
+            Ok(boxed_tool_output(FunctionToolOutput::from_text(
+                json!(payload).to_string(),
+                Some(true),
+            )))
+        })
+    }
+}
+
+impl CoreToolRuntime for ManageTaskListHandler {}
+
+pub struct ManageTaskOutputHandler;
+
+impl ToolExecutor<ToolInvocation> for ManageTaskOutputHandler {
+    fn tool_name(&self) -> ToolName {
+        ToolName::plain("manage_task_output")
+    }
+
+    fn spec(&self) -> ToolSpec {
+        create_manage_task_output_tool()
+    }
+
+    fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
+        Box::pin(async move {
+            let ToolPayload::Function { arguments } = &invocation.payload else {
+                return Err(FunctionCallError::RespondToModel(
+                    "manage_task_output handler received unsupported payload".to_string(),
+                ));
+            };
+            let args: ManageTaskIdArgs = parse_arguments(arguments)?;
+            let process_id = parse_task_id(&args.task_id)?;
+            let status = invocation
+                .session
+                .services
+                .unified_exec_manager
+                .process_status(process_id)
+                .await
+                .ok_or_else(|| {
+                    FunctionCallError::RespondToModel(format!(
+                        "unknown task_id: {}",
+                        args.task_id
+                    ))
+                })?;
+            // `aggregated_output` is only bounded by `HeadTailBuffer`'s
+            // byte-level retention cap (`UNIFIED_EXEC_OUTPUT_MAX_BYTES`, 1
+            // MiB) — far larger than the token budget every other
+            // exec-output-facing tool result respects (`exec_command`'s
+            // default of `DEFAULT_MAX_OUTPUT_TOKENS` via
+            // `ExecCommandToolOutput::truncated_output`). Apply the same
+            // default token-budget truncation here so a chatty background
+            // task can't blow past what the model would ever see through
+            // `manage_task_start`/`exec_command`.
+            let output = formatted_truncate_text(
+                &status.aggregated_output,
+                TruncationPolicy::Tokens(DEFAULT_MAX_OUTPUT_TOKENS),
+            );
+            Ok(boxed_tool_output(FunctionToolOutput::from_text(
+                json!({
+                    "status": if status.running { "running" } else { "exited" },
+                    "exit_code": status.exit_code,
+                    "output": output,
+                })
+                .to_string(),
+                Some(true),
+            )))
+        })
+    }
+}
+
+impl CoreToolRuntime for ManageTaskOutputHandler {}
+
+pub struct ManageTaskStopHandler;
+
+impl ToolExecutor<ToolInvocation> for ManageTaskStopHandler {
+    fn tool_name(&self) -> ToolName {
+        ToolName::plain("manage_task_stop")
+    }
+
+    fn spec(&self) -> ToolSpec {
+        create_manage_task_stop_tool()
+    }
+
+    fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
+        Box::pin(async move {
+            let ToolPayload::Function { arguments } = &invocation.payload else {
+                return Err(FunctionCallError::RespondToModel(
+                    "manage_task_stop handler received unsupported payload".to_string(),
+                ));
+            };
+            let args: ManageTaskIdArgs = parse_arguments(arguments)?;
+            let process_id = parse_task_id(&args.task_id)?;
+            let stopped = invocation
+                .session
+                .services
+                .unified_exec_manager
+                .terminate_process(process_id)
+                .await;
+            Ok(boxed_tool_output(FunctionToolOutput::from_text(
+                json!({ "stopped": stopped }).to_string(),
+                Some(true),
+            )))
+        })
+    }
+}
+
+impl CoreToolRuntime for ManageTaskStopHandler {}

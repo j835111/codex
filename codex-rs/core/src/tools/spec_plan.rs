@@ -744,6 +744,9 @@ fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut
 
     if environment_mode.has_environment() && features.enabled(Feature::ManageTask) {
         planned_tools.add(ManageTaskStartHandler);
+        planned_tools.add(crate::tools::handlers::manage_task::ManageTaskListHandler);
+        planned_tools.add(crate::tools::handlers::manage_task::ManageTaskOutputHandler);
+        planned_tools.add(crate::tools::handlers::manage_task::ManageTaskStopHandler);
     }
 
     if tool_suggest_enabled(turn_context)
