@@ -39,6 +39,8 @@ use crate::unified_exec::MAX_UNIFIED_EXEC_PROCESSES;
 use crate::unified_exec::MAX_YIELD_TIME_MS;
 use crate::unified_exec::MIN_EMPTY_YIELD_TIME_MS;
 use crate::unified_exec::MIN_YIELD_TIME_MS;
+use crate::unified_exec::ManageTaskEntry;
+use crate::unified_exec::ManageTaskStatus;
 use crate::unified_exec::ProcessEntry;
 use crate::unified_exec::ProcessStore;
 use crate::unified_exec::UnifiedExecContext;
@@ -47,6 +49,7 @@ use crate::unified_exec::UnifiedExecProcessManager;
 use crate::unified_exec::WriteStdinRequest;
 use crate::unified_exec::async_watcher::emit_exec_end_for_unified_exec;
 use crate::unified_exec::async_watcher::emit_failed_exec_end_for_unified_exec;
+use crate::unified_exec::async_watcher::resolve_aggregated_output;
 use crate::unified_exec::async_watcher::spawn_exit_watcher;
 use crate::unified_exec::async_watcher::start_streaming_output;
 use crate::unified_exec::clamp_yield_time;
@@ -1411,6 +1414,41 @@ impl UnifiedExecProcessManager {
                 cwd: entry.cwd.clone(),
             })
             .collect()
+    }
+
+    /// Like [`Self::list_processes`], but includes exited entries as well as
+    /// still-running ones. Intended for `manage_task`-style status listing,
+    /// where callers want to see the outcome of finished background
+    /// processes rather than have them silently disappear.
+    pub(crate) async fn list_all_processes(&self) -> Vec<ManageTaskEntry> {
+        let store = self.process_store.lock().await;
+        let mut entries = store.processes.values().collect::<Vec<_>>();
+        entries.sort_by_key(|entry| entry.process_id);
+        entries
+            .into_iter()
+            .map(|entry| ManageTaskEntry {
+                process_id: entry.process_id,
+                command: entry.hook_command.clone(),
+                running: !entry.process.has_exited(),
+            })
+            .collect()
+    }
+
+    /// Returns the running/exit/aggregated-output status for a single
+    /// process, whether it is still running or has already exited. Returns
+    /// `None` if `process_id` is not known to this manager.
+    pub(crate) async fn process_status(&self, process_id: i32) -> Option<ManageTaskStatus> {
+        let (process, transcript) = {
+            let store = self.process_store.lock().await;
+            let entry = store.processes.get(&process_id)?;
+            (Arc::clone(&entry.process), Arc::clone(&entry.transcript))
+        };
+        let aggregated_output = resolve_aggregated_output(&transcript, String::new()).await;
+        Some(ManageTaskStatus {
+            running: !process.has_exited(),
+            exit_code: process.exit_code(),
+            aggregated_output,
+        })
     }
 
     pub(crate) async fn terminate_process(&self, process_id: i32) -> bool {
