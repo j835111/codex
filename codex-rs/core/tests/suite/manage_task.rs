@@ -213,3 +213,105 @@ async fn manage_task_start_returns_task_id_without_blocking_turn() -> Result<()>
     codex.submit(Op::CleanBackgroundTerminals).await?;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn manage_task_start_surfaces_output_for_fast_finishing_command() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    skip_if_sandbox!(Ok(()));
+
+    let server = start_mock_server().await;
+    let mut builder = test_codex().with_config(|config| {
+        config
+            .features
+            .enable(Feature::UnifiedExec)
+            .expect("test config should allow feature update");
+        config
+            .features
+            .enable(Feature::ManageTask)
+            .expect("test config should allow feature update");
+    });
+    let TestCodex { codex, cwd, .. } = builder.build_with_auto_env(&server).await?;
+    let (sandbox_policy, permission_profile) =
+        turn_permission_fields(PermissionProfile::Disabled, cwd.path());
+
+    let call_id = "manage-task-start-fast-test";
+    // `echo hello` finishes almost instantly, well within the exec yield
+    // window, so `exec_command` never hands back a `process_id` for it. The
+    // handler must surface the real exit code and output directly instead of
+    // the old generic "no task_id available" error.
+    let args = json!({ "command": "echo hello" });
+
+    let response_mock = mount_sse_sequence(
+        &server,
+        vec![
+            sse(vec![
+                ev_response_created("resp-1"),
+                ev_function_call(call_id, "manage_task_start", &serde_json::to_string(&args)?),
+                ev_completed("resp-1"),
+            ]),
+            sse(vec![
+                ev_response_created("resp-2"),
+                ev_assistant_message("msg-2", "done"),
+                ev_completed("resp-2"),
+            ]),
+        ],
+    )
+    .await;
+
+    codex
+        .submit(Op::UserInput {
+            items: vec![UserInput::Text {
+                text: "run a quick command".into(),
+                text_elements: Vec::new(),
+            }],
+            final_output_json_schema: None,
+            responsesapi_client_metadata: None,
+            additional_context: Default::default(),
+            thread_settings: codex_protocol::protocol::ThreadSettingsOverrides {
+                approval_policy: Some(AskForApproval::Never),
+                sandbox_policy: Some(sandbox_policy),
+                permission_profile,
+                ..Default::default()
+            },
+        })
+        .await?;
+
+    let turn_complete = wait_for_event_with_timeout(
+        &codex,
+        |msg| matches!(msg, EventMsg::TurnComplete(_)),
+        std::time::Duration::from_secs(30),
+    )
+    .await;
+    assert!(matches!(turn_complete, EventMsg::TurnComplete(_)));
+
+    let output_text = response_mock
+        .function_call_output_text(call_id)
+        .expect("missing function_call_output text for manage_task_start call");
+    let parsed: serde_json::Value = serde_json::from_str(&output_text)
+        .expect("manage_task_start output for a fast command should be JSON");
+
+    assert!(
+        parsed.get("task_id").is_none(),
+        "a fast-finishing command has nothing to poll, so no task_id should be returned: {parsed}"
+    );
+    assert_eq!(
+        parsed.get("status").and_then(serde_json::Value::as_str),
+        Some("exited"),
+        "expected status to mark the task as already finished: {parsed}"
+    );
+    assert_eq!(
+        parsed.get("exit_code").and_then(serde_json::Value::as_i64),
+        Some(0),
+        "expected the real exit code from `echo hello`: {parsed}"
+    );
+    assert_eq!(
+        parsed
+            .get("output")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim),
+        Some("hello"),
+        "expected the real command output to be surfaced: {parsed}"
+    );
+
+    Ok(())
+}
