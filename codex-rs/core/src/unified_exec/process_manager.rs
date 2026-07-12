@@ -317,9 +317,16 @@ fn fail_process_with_message(process: &UnifiedExecProcess, message: String) -> U
     UnifiedExecError::process_failed(process.failure_message().unwrap_or(message))
 }
 
+/// Emits the terminal Failed `ExecCommandEnd` for the initial `exec_command`
+/// call directly from the request path.
+///
+/// The exit watcher (which would otherwise emit this) is only spawned once the
+/// process is handed back as still-running (see the `Alive` branch of
+/// [`UnifiedExecProcessManager::exec_command`]). Every failure/denial return
+/// below happens before that point, so no watcher exists to emit the terminal
+/// event — this helper always emits it exactly once.
 #[allow(clippy::too_many_arguments)]
-async fn emit_failed_initial_exec_end_if_unstored(
-    process_started_alive: bool,
+async fn emit_failed_initial_exec_end(
     context: &UnifiedExecContext,
     request: &ExecCommandRequest,
     cwd: PathUri,
@@ -328,10 +335,6 @@ async fn emit_failed_initial_exec_end_if_unstored(
     message: String,
     wall_time: Duration,
 ) {
-    if process_started_alive {
-        return;
-    }
-
     emit_failed_exec_end_for_unified_exec(
         Arc::clone(&context.session),
         Arc::clone(&context.turn),
@@ -460,7 +463,6 @@ impl UnifiedExecProcessManager {
             self.store_process(
                 Arc::clone(&process),
                 context,
-                &request.command,
                 request.hook_command.clone(),
                 cwd.clone(),
                 start,
@@ -514,8 +516,7 @@ impl UnifiedExecProcessManager {
                 deferred_network_approval.take(),
             )
             .await;
-            emit_failed_initial_exec_end_if_unstored(
-                process_started_alive,
+            emit_failed_initial_exec_end(
                 context,
                 &request,
                 cwd.clone(),
@@ -534,8 +535,7 @@ impl UnifiedExecProcessManager {
                 deferred_network_approval.take(),
             )
             .await;
-            emit_failed_initial_exec_end_if_unstored(
-                process_started_alive,
+            emit_failed_initial_exec_end(
                 context,
                 &request,
                 cwd.clone(),
@@ -558,7 +558,30 @@ impl UnifiedExecProcessManager {
                     exit_code,
                     process_id,
                     ..
-                } => (Some(process_id), exit_code),
+                } => {
+                    // The process is still running as we hand it back with a
+                    // pollable process_id. Only NOW do we spawn the exit
+                    // watcher, so it can emit the terminal ExecCommandEnd (and,
+                    // for a `wake_on_exit` task, the proactive completion wake)
+                    // when the process later exits. Deferring the watcher to
+                    // this branch is what guarantees a fast command that exits
+                    // within the yield window (the `Exited` branch below, which
+                    // reports synchronously) is never ALSO delivered a second
+                    // time by a wake.
+                    spawn_exit_watcher(
+                        Arc::clone(&process),
+                        Arc::clone(&context.session),
+                        Arc::clone(&context.turn),
+                        context.call_id.clone(),
+                        request.command.clone(),
+                        cwd.clone(),
+                        process_id,
+                        Arc::clone(&transcript),
+                        start,
+                        request.wake_on_exit,
+                    );
+                    (Some(process_id), exit_code)
+                }
                 ProcessStatus::Exited { exit_code, entry } => {
                     if let Err(message) =
                         finish_deferred_network_approval_after_process_exit_for_session(
@@ -569,6 +592,25 @@ impl UnifiedExecProcessManager {
                     {
                         return Err(fail_process_with_message(entry.process.as_ref(), message));
                     }
+                    // The process exited within the yield window, so we report
+                    // its exit synchronously (process_id `None`). No exit
+                    // watcher was spawned for it, so emit the terminal
+                    // ExecCommandEnd here — exactly once — the same way the
+                    // short-lived `else` branch below does.
+                    let exit = exit_code.unwrap_or(-1);
+                    emit_exec_end_for_unified_exec(
+                        Arc::clone(&context.session),
+                        Arc::clone(&context.turn),
+                        context.call_id.clone(),
+                        request.command.clone(),
+                        cwd.clone(),
+                        Some(process_id.to_string()),
+                        Arc::clone(&transcript),
+                        text.clone(),
+                        exit,
+                        wall_time,
+                    )
+                    .await;
                     process.check_for_sandbox_denial_with_text(&text).await?;
                     (None, exit_code)
                 }
@@ -585,8 +627,7 @@ impl UnifiedExecProcessManager {
             )
             .await;
             if let Err(message) = finish_result {
-                emit_failed_initial_exec_end_if_unstored(
-                    process_started_alive,
+                emit_failed_initial_exec_end(
                     context,
                     &request,
                     cwd.clone(),
@@ -858,12 +899,20 @@ impl UnifiedExecProcessManager {
         })
     }
 
+    /// Registers a live process in the store before the initial yield wait so
+    /// interrupting the turn cannot drop the last `Arc` and terminate it.
+    ///
+    /// Note: this deliberately does NOT spawn the exit watcher. The watcher is
+    /// spawned later, only if the process is handed back as still-running (see
+    /// the `Alive` branch of [`Self::exec_command`]); a process that exits
+    /// within the yield window reports its exit synchronously and emits its own
+    /// terminal event, so spawning a wake-carrying watcher for it would deliver
+    /// its completion twice.
     #[allow(clippy::too_many_arguments)]
     async fn store_process(
         &self,
         process: Arc<UnifiedExecProcess>,
         context: &UnifiedExecContext,
-        command: &[String],
         hook_command: String,
         cwd: PathUri,
         started_at: Instant,
@@ -900,19 +949,6 @@ impl UnifiedExecProcessManager {
             unregister_network_approval_for_entry(&pruned_entry).await;
             pruned_entry.process.terminate();
         }
-
-        spawn_exit_watcher(
-            Arc::clone(&process),
-            Arc::clone(&context.session),
-            Arc::clone(&context.turn),
-            context.call_id.clone(),
-            command.to_vec(),
-            cwd,
-            process_id,
-            transcript,
-            started_at,
-            wake_on_exit,
-        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1417,12 +1453,23 @@ impl UnifiedExecProcessManager {
     }
 
     /// Like [`Self::list_processes`], but includes exited entries as well as
-    /// still-running ones. Intended for `manage_task`-style status listing,
-    /// where callers want to see the outcome of finished background
-    /// processes rather than have them silently disappear.
+    /// still-running ones, and is scoped to `manage_task`-originated processes
+    /// only.
+    ///
+    /// Only entries whose `wake_on_exit` flag is set (i.e. started via
+    /// `manage_task_start`) are returned; ordinary interactive `exec_command`
+    /// PTY sessions the model started for unrelated reasons are deliberately
+    /// excluded so `manage_task_list` cannot enumerate them. Intended for
+    /// `manage_task`-style status listing, where callers want to see the
+    /// outcome of finished background tasks rather than have them silently
+    /// disappear.
     pub(crate) async fn list_all_processes(&self) -> Vec<ManageTaskEntry> {
         let store = self.process_store.lock().await;
-        let mut entries = store.processes.values().collect::<Vec<_>>();
+        let mut entries = store
+            .processes
+            .values()
+            .filter(|entry| entry.wake_on_exit)
+            .collect::<Vec<_>>();
         entries.sort_by_key(|entry| entry.process_id);
         entries
             .into_iter()
@@ -1435,12 +1482,20 @@ impl UnifiedExecProcessManager {
     }
 
     /// Returns the running/exit/aggregated-output status for a single
-    /// process, whether it is still running or has already exited. Returns
-    /// `None` if `process_id` is not known to this manager.
+    /// `manage_task`-originated process, whether it is still running or has
+    /// already exited.
+    ///
+    /// Returns `None` if `process_id` is not known to this manager OR if the
+    /// entry is not a `manage_task`-flagged (`wake_on_exit`) process — an
+    /// ordinary interactive `exec_command` session is treated exactly like an
+    /// unknown `process_id` so `manage_task_output` cannot dump its transcript.
     pub(crate) async fn process_status(&self, process_id: i32) -> Option<ManageTaskStatus> {
         let (process, transcript) = {
             let store = self.process_store.lock().await;
             let entry = store.processes.get(&process_id)?;
+            if !entry.wake_on_exit {
+                return None;
+            }
             (Arc::clone(&entry.process), Arc::clone(&entry.transcript))
         };
         let aggregated_output = resolve_aggregated_output(&transcript, String::new()).await;
@@ -1449,6 +1504,18 @@ impl UnifiedExecProcessManager {
             exit_code: process.exit_code(),
             aggregated_output,
         })
+    }
+
+    /// Returns `true` only when `process_id` refers to a `manage_task`-flagged
+    /// (`wake_on_exit`) entry that is still registered. Used by
+    /// `manage_task_stop` to refuse to terminate ordinary interactive
+    /// `exec_command` PTY sessions via the shared `terminate_process` path.
+    pub(crate) async fn is_manage_task_process(&self, process_id: i32) -> bool {
+        let store = self.process_store.lock().await;
+        store
+            .processes
+            .get(&process_id)
+            .is_some_and(|entry| entry.wake_on_exit)
     }
 
     pub(crate) async fn terminate_process(&self, process_id: i32) -> bool {

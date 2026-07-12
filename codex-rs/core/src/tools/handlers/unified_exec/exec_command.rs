@@ -99,7 +99,9 @@ impl ToolExecutor<ToolInvocation> for ExecCommandHandler {
 
     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
         Box::pin(async move {
-            self.handle_call(invocation)
+            // The model-visible `exec_command` tool never enables `wake_on_exit`;
+            // only `manage_task_start` does, via its own `handle_call` argument.
+            self.handle_call(invocation, /*wake_on_exit*/ false)
                 .await
                 .map(boxed_tool_output)
         })
@@ -107,9 +109,14 @@ impl ToolExecutor<ToolInvocation> for ExecCommandHandler {
 }
 
 impl ExecCommandHandler {
+    /// `wake_on_exit` is passed out-of-band (NOT parsed from the model-supplied
+    /// arguments) so it stays a genuinely internal flag: only
+    /// `manage_task_start` sets it to `true`; the model-facing tool path always
+    /// passes `false`.
     pub(crate) async fn handle_call(
         &self,
         invocation: ToolInvocation,
+        wake_on_exit: bool,
     ) -> Result<ExecCommandToolOutput, FunctionCallError> {
         let ToolInvocation {
             session,
@@ -252,7 +259,6 @@ impl ExecCommandHandler {
             additional_permissions,
             justification,
             prefix_rule,
-            wake_on_exit,
             ..
         } = args;
 
