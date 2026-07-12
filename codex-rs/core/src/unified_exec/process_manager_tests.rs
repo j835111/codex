@@ -301,8 +301,7 @@ async fn failed_initial_end_for_unstored_process_uses_fallback_output() {
         .await
         .push_chunk(b"PARTIAL_TRANSCRIPT".to_vec());
 
-    emit_failed_initial_exec_end_if_unstored(
-        /*process_started_alive*/ false,
+    emit_failed_initial_exec_end(
         &context,
         &request,
         #[allow(deprecated)]

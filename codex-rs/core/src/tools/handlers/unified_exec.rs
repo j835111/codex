@@ -45,13 +45,13 @@ pub(crate) struct ExecCommandArgs {
     justification: Option<String>,
     #[serde(default)]
     prefix_rule: Option<Vec<String>>,
-    /// Internal-only: true when this exec was started by `manage_task_start` and
-    /// should proactively deliver its exit code as a new user turn. Never part of
-    /// the model-visible `exec_command` tool schema — only ManageTask's handler
-    /// sets this by constructing the JSON payload directly.
-    #[serde(default)]
-    pub(crate) wake_on_exit: bool,
 }
+// NOTE: There is deliberately no `wake_on_exit` field here. `wake_on_exit` is a
+// genuinely internal flag (see `ExecCommandHandler::handle_call`'s parameter):
+// because it is NOT a field of this struct, a model that includes
+// `"wake_on_exit": true` in its raw `exec_command` arguments has that key
+// silently dropped by serde rather than honored. Only `manage_task_start`, via
+// the dedicated `handle_call` parameter, can enable it. Do not re-add it here.
 
 #[derive(Debug, Deserialize)]
 struct ExecCommandEnvironmentArgs {

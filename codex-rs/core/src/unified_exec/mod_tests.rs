@@ -909,7 +909,10 @@ async fn list_all_processes_includes_exited_entries() -> anyhow::Result<()> {
         session: Arc::downgrade(&session),
         last_used: Instant::now(),
         transcript: Arc::new(tokio::sync::Mutex::new(HeadTailBuffer::default())),
-        wake_on_exit: false,
+        // A real `manage_task_start`-originated background entry always has
+        // `wake_on_exit: true`; `list_all_processes`/`process_status` are now
+        // scoped to those, so this test must register it as one.
+        wake_on_exit: true,
     };
     manager
         .process_store
@@ -1128,15 +1131,141 @@ async fn spawn_and_fail_background_process(
     Ok(process_id)
 }
 
+/// Spawns a real, still-running background process (mirroring what a
+/// `manage_task_start` call does for a process handed back as still-running),
+/// starts its output streaming, and runs the real
+/// `async_watcher::spawn_exit_watcher` on it with `wake_on_exit: true`. The
+/// command exits cleanly with a distinct non-zero exit code shortly after,
+/// exercising the watcher's SUCCESS branch.
+async fn spawn_and_finish_background_process(
+    session: &Arc<Session>,
+    turn: &Arc<TurnContext>,
+    call_id: &str,
+) -> anyhow::Result<i32> {
+    let manager = &session.services.unified_exec_manager;
+    let process_id = manager.allocate_process_id().await;
+    #[allow(deprecated)]
+    let cwd = turn.cwd.clone();
+    let command = vec![
+        "bash".to_string(),
+        "-lc".to_string(),
+        "sleep 0.3; exit 7".to_string(),
+    ];
+    let request = test_exec_request(turn, command.clone(), cwd.clone(), shell_env());
+
+    let process = Arc::new(
+        manager
+            .open_session_with_prepared_exec_env(
+                process_id,
+                &request,
+                /*tty*/ false,
+                Box::new(NoopSpawnLifecycle),
+                turn.environments
+                    .primary()
+                    .expect("turn environment")
+                    .environment
+                    .as_ref(),
+            )
+            .await?,
+    );
+    assert!(
+        !process.has_exited(),
+        "background process should still be alive when the exit watcher is armed"
+    );
+
+    let context =
+        UnifiedExecContext::new(Arc::clone(session), Arc::clone(turn), call_id.to_string());
+    let transcript = Arc::new(tokio::sync::Mutex::new(HeadTailBuffer::default()));
+    async_watcher::start_streaming_output(&process, &context, Arc::clone(&transcript));
+
+    async_watcher::spawn_exit_watcher(
+        Arc::clone(&process),
+        Arc::clone(session),
+        Arc::clone(turn),
+        call_id.to_string(),
+        command,
+        cwd.into(),
+        process_id,
+        transcript,
+        Instant::now(),
+        /*wake_on_exit*/ true,
+    );
+
+    Ok(process_id)
+}
+
+/// SUCCESS-branch analog of `wake_on_exit_failure_branch_starts_a_new_turn_when_idle`
+/// and the removed integration test `wake_on_exit_starts_a_new_turn_with_exit_code`:
+/// a cleanly-exiting `wake_on_exit` background process, once it finishes while
+/// the thread is idle, must proactively start a genuinely new turn carrying its
+/// real exit code. `active_turn` flips synchronously inside
+/// `try_start_turn_if_idle` (before the spawned turn task runs), so observing it
+/// `Some` here proves a real new turn started -- not a coincidental pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wake_on_exit_success_branch_starts_a_new_turn_when_idle() -> anyhow::Result<()> {
+    let (session, turn, rx_event) = make_session_and_context_with_rx().await;
+    let call_id = "wake-on-exit-success-idle";
+
+    assert!(
+        session.active_turn.lock().await.is_none(),
+        "session should start idle"
+    );
+
+    spawn_and_finish_background_process(&session, &turn, call_id).await?;
+
+    // The exit watcher's success (non-failure) branch emits an ExecCommandEnd
+    // carrying the process's *real* exit code once it exits. The event's
+    // `ExecCommandStatus` is derived purely from that exit code (0 => Completed,
+    // non-zero => Failed; see `emit_exec_stage` in tools/events.rs), so a clean
+    // `exit 7` surfaces as `Failed` with `exit_code == 7`. The load-bearing
+    // assertion here is `exit_code == 7`: it proves the watcher took the SUCCESS
+    // (non-failure) branch, which reports the real exit code, rather than the
+    // FAILURE branch, which hardcodes `exit_code == -1` (see
+    // `wake_on_exit_failure_branch_starts_a_new_turn_when_idle`). A non-zero
+    // exit code is not a process failure -- `ExecCommandStatus::Failed` at the
+    // protocol level and the watcher's failure-message branch are distinct.
+    let end_event = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let event = rx_event.recv().await.expect("event channel open");
+            if let EventMsg::ExecCommandEnd(ev) = event.msg
+                && ev.call_id == call_id
+            {
+                return ev;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for ExecCommandEnd");
+    assert_eq!(end_event.status, ExecCommandStatus::Failed);
+    assert_eq!(end_event.exit_code, 7);
+
+    let started_new_turn = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if session.active_turn.lock().await.is_some() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .is_ok();
+    assert!(
+        started_new_turn,
+        "wake_on_exit should have started a new turn while the thread was idle"
+    );
+
+    session.abort_all_tasks(TurnAbortReason::Interrupted).await;
+    Ok(())
+}
+
 /// Covers `async_watcher::spawn_exit_watcher`'s FAILURE branch (used when a
 /// background process crashes rather than exiting cleanly instead of the
 /// SUCCESS branch a clean `sleep`/exit-code path takes) and confirms that,
 /// when the thread is idle, it genuinely starts a new turn -- the same
-/// wake-mechanism proof `wake_on_exit_starts_a_new_turn_with_exit_code` (in
-/// `tests/suite/manage_task.rs`) gives for the clean-exit path, just observed
-/// via `Session` state instead of a second mocked SSE turn (see the doc
-/// comment on `wake_on_exit_failure_message_is_not_an_exit_code` below for why
-/// a full SSE-mocked integration test wasn't feasible here).
+/// wake-mechanism proof `wake_on_exit_success_branch_starts_a_new_turn_when_idle`
+/// (above) gives for the clean-exit path, just for the failure path (see the
+/// doc comment on `wake_on_exit_failure_message_is_not_an_exit_code` below for
+/// why a full SSE-mocked integration test wasn't feasible here).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wake_on_exit_failure_branch_starts_a_new_turn_when_idle() -> anyhow::Result<()> {
     let (session, turn, rx_event) = make_session_and_context_with_rx().await;

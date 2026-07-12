@@ -50,13 +50,6 @@ impl ToolExecutor<ToolInvocation> for ManageTaskStartHandler {
             let mut rewritten = json!({
                 "cmd": args.command,
                 "tty": false,
-                // Internal-only field on `ExecCommandArgs`, never part of the
-                // model-visible `exec_command` schema. Setting it here — and
-                // only here — is what makes a background task started via
-                // `manage_task_start` proactively deliver its exit code as a
-                // new turn once it finishes. This must always be `true` for
-                // this handler; the model has no way to turn it off.
-                "wake_on_exit": true,
             });
             if let Some(cwd) = args.cwd {
                 rewritten["workdir"] = json!(cwd);
@@ -67,8 +60,14 @@ impl ToolExecutor<ToolInvocation> for ManageTaskStartHandler {
                 })?,
             };
 
+            // `wake_on_exit` is passed out-of-band here rather than through the
+            // rewritten JSON: it is NOT a field of `ExecCommandArgs`, so it can
+            // only be enabled via this dedicated argument. Setting it `true` —
+            // and only here — is what makes a background task started via
+            // `manage_task_start` proactively deliver its exit code as a new
+            // turn once it finishes. The model has no way to turn it on or off.
             let output = ExecCommandHandler::default()
-                .handle_call(invocation)
+                .handle_call(invocation, /*wake_on_exit*/ true)
                 .await?;
 
             match output.process_id {
@@ -230,6 +229,22 @@ impl ToolExecutor<ToolInvocation> for ManageTaskStopHandler {
             };
             let args: ManageTaskIdArgs = parse_arguments(arguments)?;
             let process_id = parse_task_id(&args.task_id)?;
+            // `terminate_process` is shared with other unified_exec paths and
+            // will happily kill ANY process_id. Scope this handler to
+            // manage_task-started tasks first so a stray/hostile `task_id` can
+            // never terminate an unrelated interactive `exec_command` session.
+            if !invocation
+                .session
+                .services
+                .unified_exec_manager
+                .is_manage_task_process(process_id)
+                .await
+            {
+                return Err(FunctionCallError::RespondToModel(format!(
+                    "unknown task_id: {}",
+                    args.task_id
+                )));
+            }
             let stopped = invocation
                 .session
                 .services
